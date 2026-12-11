@@ -17,20 +17,27 @@ its tests and this page. The template's README describes the installer.
 
 ## The example: the loop's delay
 
-[`loopback.py`](app/root/usr/share/notebooks/examples/loopback.py) measures how long a sample takes from TX1 to RX1 over a cable, to a
-fraction of a sample. It checks the cable on the 2.4 GHz band from the gateware's spectrum
-engine, with TX1's tone in it, then sends 100 single packets in full duplex. Receive and transmit
-share one sample counter, so each reply lines up with its packet to the sample. The average of the
-replies has 20 dB less noise. Its figures, run on an R2, TX1 to RX1 through a 10 dB attenuator:
+[`loopback.py`](app/root/usr/share/notebooks/examples/loopback.py) measures how long a sample
+takes from TX1 to RX1 over a cable, to a fraction of a sample, at 1575.42 MHz. It checks the
+cable on the band around it from the gateware's spectrum engine, with TX1's tone in it, then asks
+the radio server's `loopdelay` for the measurement and draws what the server returns. Receive and
+transmit share one sample counter, so each reply lines up with its packet to the sample: the
+server sends 10 000 packets in full duplex, about 4 200 a second, adds their replies in 100
+batches of 100 and measures each batch's sum. A second, shorter run measures 1 000 replies one by
+one, to show what a single packet gives. Its figures, run on an R2, each loop through a 10 dB attenuator:
 
-![The 2.4 GHz band from 2.39 to 2.50 GHz, the noise around -90 dBFS and TX1's tone 56 dB above it at 2441.92 MHz](docs/images/band.png)
+![The band from 1530 to 1620 MHz, TX1's tone at 1577.34 MHz 77 dB above the band's median](docs/images/band.png)
 
-![One reply's pulse in its noise beside 100 replies averaged, and the averaged cross-correlation peaking at 44.1 samples](docs/images/pulse.png)
+![One reply's pulse in its noise beside 10 000 replies averaged, and the averaged cross-correlation peaking at 44.24 samples](docs/images/pulse.png)
 
-![The delays of 100 single packets around 717.8 ns, a spread of 0.31 ns](docs/images/delays.png)
+![The delays of 1 000 single replies, spread 228 ps, above those of 100 averages of 100, spread 21 ps](docs/images/delays.png)
 
-The delay was 44.103 samples (717.8 ns at 61.44 MSPS); the radio server's own `loopdelay`
-measured 44.25 with its sinc pulse. 100 packets take 0.8 s.
+![The carrier's phase at 1575.42 MHz of 1 000 single replies, spread 1.43 ps (428 µm), above that of 100 averages of 100, spread 0.22 ps (67 µm), in ps, degrees on top and µm of light's travel below](docs/images/phase.png)
+
+The delay was 44.240 samples (720.06 ns at 61.44 MSPS), known to ±2.1 ps. The 10 000 replies
+took 2.4 s; the whole notebook, with the band's scan and every configuration of the port, about
+a minute. It needs a radio server whose `loopdelay` returns its finished data (`batches` and
+`data`).
 
 ## Step by step
 
@@ -58,19 +65,24 @@ The card is ZeSDR's own, with the notebooks in its radio server's container: a b
 ZeSDR boots from it as from the released card ([ZeSDR's
 README](https://github.com/ZeSDR/ZeSDR#from-a-microsd-card-then-for-good)).
 
-### 2. Cable TX1 to RX1
+### 2. Cable the two loops
 
-For the example, join the R2's TX1 to its RX1 with SMA cables through a 10 dB attenuator, as for
-the figures above:
+For the example, join the R2's TX1 to its RX1, and its TX2 to its RX2, each with SMA cables
+through a 10 dB attenuator of its own, as for the figures above:
 
 ```mermaid
 flowchart LR
     TX1["TX1<br/>about -28.5 dBm"] -- SMA --> A1["10 dB attenuator"] -- SMA --> RX1["RX1<br/>about -38.5 dBm"]
+    TX2["TX2<br/>about -28.5 dBm"] -- SMA --> A2["10 dB attenuator"] -- SMA --> RX2["RX2<br/>about -38.5 dBm"]
 ```
 
-The notebook transmits at 50 dB below TX1's maximum, about -28.5 dBm; through the attenuator about
--38.5 dBm reaches RX1, 41 dB below the +2.5 dBm it takes at most. A plain cable stays within that
-limit too (31 dB below it); the attenuator adds margin and gives the level of the figures.
+The radio server measures every configuration of the port: TX1 to RX1 and TX2 to RX2, each alone
+at 61.44 MSPS, and both at once at 30.72 MSPS; the second loop gives TX2's and RX2's own figures,
+and without it they are left out. Both of the R2's TX ports have their amplifier, and the
+notebook transmits on each at 50 dB below its maximum, about -28.5 dBm; through the attenuator
+about -38.5 dBm reaches the RX port, 41 dB below the +2.5 dBm it takes at most. A plain cable stays
+within that limit too (31 dB below it); the attenuators add margin and give the level of the
+figures.
 
 ### 3. The web password, once
 
@@ -92,7 +104,7 @@ runs; marimo behind it a little later.
 ### 5. Run the notebook
 
 Open [`loopback.py`](app/root/usr/share/notebooks/examples/loopback.py) and run it (**Run all**, or each cell). It does not run by itself when it is
-opened, as it drives the radio and transmits. It takes about half a minute.
+opened, as it drives the radio and transmits. It takes about a minute.
 
 ## Where things are
 

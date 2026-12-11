@@ -23,7 +23,9 @@
 # A marimo notebook (cells as functions, each variable defined in one cell,
 # its readers run again when it changes). It holds the radio's lease, through
 # zesdr_client on the board's own socket, for as long as the notebook runs:
-# the AD9361 is powered until its kernel ends, then powered down.
+# the AD9361 is powered until its kernel ends, then powered down. The
+# measurement is the radio server's loopdelay: every reply is summed and
+# measured inside the server, and the notebook draws what it returns.
 #
 # marimo runs nothing when a notebook is opened (its default): it waits for
 # Run, as this one drives the radio and transmits.
@@ -44,10 +46,12 @@ def _(mo):
         **RX1** over a cable, to a fraction of a sample. It uses what makes ZeSDR's radio
         coherent: receive and transmit count the same samples (one sample counter), and in full
         duplex the board returns, for every packet it transmits, the samples it received at the
-        same instants.
+        same instants. The radio server does the whole measurement, thousands of packets a
+        second; this notebook asks for it and draws what comes back.
 
-        **Before it runs:** join **TX1** to **RX1** with SMA cables through a 10 dB attenuator.
-        TX1 transmits at 50 dB below its maximum, so about -38.5 dBm reaches RX1.
+        **Before it runs:** join **TX1** to **RX1**, and **TX2** to **RX2** for their own
+        figures, each with SMA cables through a 10 dB attenuator. Each TX transmits at 50 dB below
+        its maximum, so about -38.5 dBm reaches its RX.
         """
     )
     return
@@ -63,9 +67,8 @@ def _():
 
     from zesdr_client import Board
     from zesdr_client.bandplan import BandPlan
-    from zesdr_client.iq import IQ
     from zesdr_client.radio import Radio
-    return BandPlan, Board, IQ, Radio, mo, np, plt, time
+    return BandPlan, Board, Radio, mo, np, plt, time
 
 
 @app.cell(hide_code=True)
@@ -76,7 +79,7 @@ def _(mo):
 
         - **1R1T at 61.44 MSPS**: one channel each way at the chip's top rate; a sample is
           16.3 ns.
-        - **Both LOs at 2.44 GHz**, both RF bandwidths 0.6 of the rate.
+        - **Both LOs at 1575.42 MHz**, both RF bandwidths 0.6 of the rate.
         - **TX1 at 50 dB attenuation.** TX1's amplifier gives about +21.5 dBm at 0 dB, so 50 dB
           leaves about -28.5 dBm on the cable, 31 dB below the +2.5 dBm RX1 takes at most. Keep
           `TX_GAIN` at -50 or lower without an attenuator in the cable.
@@ -87,7 +90,7 @@ def _(mo):
 
 @app.cell
 def _(Board, Radio):
-    LO = 2.44e9
+    LO = 1575.42e6
     RATE = 61.44e6
     BANDWIDTH = 0.6 * RATE
     TX_GAIN = -50        # dB: TX1's attenuation. Never above -50 without an attenuator.
@@ -113,7 +116,7 @@ def _(mo):
         r"""
         ## The cable checked
 
-        The 2.4 GHz band first, from the gateware's spectrum engine: it hops the receive LO
+        The band around the carrier first, from the gateware's spectrum engine: it hops the receive LO
         across the band, a fast-lock profile each, and sends the spectrum of each (an FFT of
         8192 points made in the gateware), joined here into one, while the chip's own test tone goes out on TX1, 1.92 MHz above its
         LO. The tone must stand out of the band: without the cable only noise arrives.
@@ -127,7 +130,7 @@ def _(BandPlan, LO, RATE, np, plt, radio):
     radio.rx.bandwidth = 56e6
     radio.request("stream_tx", on=True)     # TX1 and its amplifier on.
     radio.tone(1, 0)                    # 1/32 of the rate above the TX LO, at full scale.
-    _plan = BandPlan.covering([(2.4e9, 2.49e9)], rate=RATE)
+    _plan = BandPlan.covering([(LO - 45e6, LO + 45e6)], rate=RATE)
     with radio.spectrum(_plan) as _scans:
         _scan = _scans.scan()
     _f, _db = _scan.hz, _scan.db
@@ -141,7 +144,7 @@ def _(BandPlan, LO, RATE, np, plt, radio):
     _ax.plot(_f / 1e9, _db, lw=0.6)
     _ax.axvline(_tone / 1e9, color="tab:red", lw=0.8, ls=":", label="TX1's tone")
     _ax.set(xlabel="frequency (GHz)", ylabel="dB",
-            title=f"2.4 GHz band: TX1's tone {_peak - _floor:.0f} dB above the median")
+            title=f"{LO / 1e6:.2f} MHz ± 45 MHz: TX1's tone {_peak - _floor:.0f} dB above the median")
     _ax.legend()
     _ax.grid(alpha=0.3)
     band = (_f, _db)                    # The cells after it run after it.
@@ -153,136 +156,67 @@ def _(BandPlan, LO, RATE, np, plt, radio):
 def _(mo):
     mo.md(
         r"""
-        ## The pulse
+        ## 10 000 packets, measured in the radio server
 
-        One packet carries the whole measurement: a chirp across ±0.25 of the rate,
-        Hamming-windowed, at the packet's start, then zeros for the delay to show in. In full
-        duplex its reply has the received samples of the same instants, so the pulse's start is
-        known to the sample.
+        The radio server's `loopdelay` sends one packet again and again, a Hamming-windowed
+        sinc pulse at its start, many in flight at once: as each reply comes in the next packet
+        is already on its way. The replies are aligned by the sample counter, which coherence
+        makes exact, and added up, so their sum keeps the pulse and loses the noise: adding N
+        replies makes the noise about √N times smaller, and an addition is all a reply costs, so
+        the server keeps up with the link.
+
+        Here it adds 10 000 replies in 100 batches of 100, and measures each batch's sum after
+        the run: its delay and the phase of the carrier that came back. A second, shorter run
+        measures 1 000 replies one by one, to show what a single packet gives. The server runs
+        each of the port's configurations (TX1 to RX1, TX2 to RX2, both at once); the charts
+        below are TX1 to RX1's.
         """
     )
     return
 
 
 @app.cell
-def _(BANDWIDTH, IQ, LO, RX_GAIN, band, np, plt, radio, time):
+def _(LO, RX_GAIN, TX_GAIN, band, radio, time):
     assert band                         # After the band's scan, which shares the radio.
-    radio.rx.lo = LO                    # Leaves the scan's fast-lock mode.
-    radio.rx.bandwidth = BANDWIDTH
-    radio.rx.gain = RX_GAIN
-    iq = IQ(radio).__enter__()          # Slot 1 to this notebook's socket, until iq.close().
-    iq.stream_duplex(True)
-    iq.stream_rx(1)                     # Receive channel 1 (RX1) in the replies.
-    iq.stream_tx(True)
-    time.sleep(0.02)                    # The chains settle.
 
-    SETS = 485                          # One packet of one channel.
-    LENGTH = 256
-    _t = np.arange(LENGTH)
-    _f0, _f1 = -0.25, 0.25              # Of the rate.
-    _phase = 2 * np.pi * (_f0 * _t + (_f1 - _f0) * _t ** 2 / (2 * LENGTH))
-    pulse = (0.7 * np.hamming(LENGTH) * np.exp(1j * _phase)).astype(np.complex64)
-    packet = np.zeros(SETS, np.complex64)
-    packet[:LENGTH] = pulse
-
-    _fig, _ax = plt.subplots(figsize=(10, 3))
-    _ax.plot(packet.real, lw=0.8, label="I")
-    _ax.plot(packet.imag, lw=0.8, label="Q")
-    _ax.set(xlabel="sample", title="the packet sent")
-    _ax.legend()
-    _ax.grid(alpha=0.3)
-    _fig
-    return LENGTH, SETS, iq, packet, pulse
-
-
-@app.cell
-def _(SETS, np, pulse):
-    N_FFT, UP = 1024, 32                        # At least 2 * SETS; 1/32-sample steps.
-    _bins = np.fft.fftfreq(N_FFT) * N_FFT       # Signed bins.
-    _fine = np.arange(-UP, UP + 1) / UP         # Within a sample of the peak.
-    _near = np.exp(2j * np.pi * np.outer(_bins, _fine) / N_FFT).astype(np.complex64)
-    _sent = np.conj(np.fft.fft(pulse, N_FFT)).astype(np.complex64)
-
-    def delay_of(rx):
-        # The pulse's delay in each reply (a row of rx), in samples: the peak of
-        # the cross-correlation from one FFT, then the band-limited correlation
-        # evaluated within a sample of it in 1/UP steps (the matrix made once),
-        # and a parabola through the three highest.
-        rx = np.atleast_2d(rx)
-        spectrum = np.fft.fft(rx, N_FFT, axis=-1).astype(np.complex64) * _sent
-        coarse = np.abs(np.fft.ifft(spectrum, axis=-1))[:, :SETS]
-        i = np.argmax(coarse, axis=-1)
-        c = np.abs((spectrum * np.exp(2j * np.pi * np.outer(i, _bins) / N_FFT).astype(np.complex64)) @ _near)
-        j = np.clip(np.argmax(c, axis=-1), 1, 2 * UP - 1)
-        rows = np.arange(len(c))
-        left, top, right = c[rows, j - 1], c[rows, j], c[rows, j + 1]
-        return i + _fine[j] + 0.5 * (left - right) / (left - 2 * top + right) / UP, coarse
-    return (delay_of,)
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(
-        r"""
-        ## 100 packets
-
-        Each packet is sent at once; as its reply comes in the next goes out, and the reply is
-        worked on while that one is on its way. The replies are aligned by the sample counter,
-        which coherence makes exact, so their sum keeps the pulse and loses the noise: 100
-        replies averaged bring the noise down by 20 dB. Only the running sum is kept, and each
-        reply's own delay.
-        """
-    )
-    return
-
-
-@app.cell
-def _(LENGTH, RATE, SETS, delay_of, iq, np, packet, time):
-    COUNT = 100
-    _total = np.zeros(SETS, np.complex64)
-    singles = np.empty(COUNT)
-    first = None
-    _lost, _started = 0, time.monotonic()
-    iq.send(packet)
-    _k = 0
-    while _k < COUNT:
+    def _loopdelay(packets, batches):
+        # The server's measurement through slot 1, bound for Linux while it runs,
+        # with its finished data; the reply's test of TX1 to RX1 alone.
+        radio.request("slot_linux", slot=1, port=6001)
         try:
-            _reply = iq.reply(SETS)
-        except TimeoutError:                # Lost on the way: send again.
-            _lost += 1
-            iq.send(packet)
-            continue
-        if _k + 1 < COUNT:
-            iq.send(packet)                 # The next one flies while this one is worked on.
-        _total += _reply
-        singles[_k] = delay_of(_reply)[0][0]
-        first = _reply if first is None else first
-        _k += 1
-    _elapsed = time.monotonic() - _started
-    average = _total / COUNT
-    (delay,), (correlation,) = delay_of(average)
+            reply = radio.request("loopdelay", rx_gain_mdb=RX_GAIN * 1000, tx_gain_mdb=round(TX_GAIN * 1000),
+                                  hz=int(LO), packets=packets, batches=batches, data=True)
+        finally:
+            radio.request("slot_off", slot=1)
+        return reply, next(t for t in reply.results if t.config.startswith("TX1->RX1"))
 
-    def _dbfs(x):
-        return 10 * np.log10(np.mean(np.abs(x) ** 2) + 1e-20)
-
-    _tail = slice(LENGTH + 100, SETS)       # After the pulse: noise only.
-    print(f"{COUNT} replies in {_elapsed:.1f} s ({_elapsed / COUNT * 1e3:.1f} ms each), {_lost} lost")
-    print(f"delay {delay:.3f} samples, {delay / RATE * 1e9:.1f} ns")
-    print(f"single packets: {np.median(singles):.3f} samples median, spread {singles.std():.4f} samples")
-    print(f"noise: {_dbfs(first[_tail]):.1f} dBFS in one reply, {_dbfs(average[_tail]):.1f} dBFS averaged")
-    return COUNT, average, correlation, delay, first, singles
+    _started = time.monotonic()
+    reply, test = _loopdelay(10_000, 100)            # 100 batches of 100 replies.
+    _middle = time.monotonic()
+    _single_reply, single = _loopdelay(1_000, 1_000)  # A batch a reply.
+    _ended = time.monotonic()
+    print(f"10 000 replies a configuration: {test.elapsed_ms / 1000:.1f} s for TX1 to RX1 "
+          f"({test.per_second} a second), the request {_middle - _started:.1f} s")
+    print(f"1 000 replies one by one: the request {_ended - _middle:.1f} s")
+    return reply, single, test
 
 
 @app.cell
-def _(COUNT, average, correlation, delay, first, np, plt):
+def _(np, plt, test):
+    _ch = test.channels[0]              # RX1.
+    _reply = np.hypot(_ch.reply_re, _ch.reply_im)
+    _mean = np.hypot(_ch.mean_re, _ch.mean_im)
+    _lags = np.asarray(_ch.correlation_lags)
+
     _fig, _axes = plt.subplots(1, 2, figsize=(14, 4))
-    _axes[0].plot(np.abs(first), lw=0.6, alpha=0.6, label="one reply")
-    _axes[0].plot(np.abs(average), lw=1, label=f"{COUNT} averaged")
-    _axes[0].set(xlabel="sample", ylabel="|x|", title="the received pulse")
+    _axes[0].plot(_reply, lw=0.6, alpha=0.6, label="one reply")
+    _axes[0].plot(_mean, lw=1, label=f"{test.summed} averaged")
+    _axes[0].set(xlabel="sample", ylabel="|x| (of full scale)", title="the received pulse")
     _axes[0].legend()
-    _axes[1].plot(np.arange(correlation.size), correlation / correlation.max(), "o-", lw=0.8, ms=3)
-    _axes[1].axvline(delay, color="tab:red", lw=0.8, ls=":")
-    _axes[1].set(xlim=(delay - 8, delay + 8), xlabel="delay (samples)", title="cross-correlation, averaged")
+    _axes[1].plot(np.arange(_lags.size), _lags, "o-", lw=0.8, ms=3)
+    _axes[1].axvline(_ch.delay_sets, color="tab:red", lw=0.8, ls=":")
+    _axes[1].set(xlim=(_ch.delay_sets - 8, _ch.delay_sets + 8), xlabel="delay (samples)",
+                 title="cross-correlation, averaged")
     for _ax in _axes:
         _ax.grid(alpha=0.3)
     _fig.tight_layout()
@@ -290,104 +224,90 @@ def _(COUNT, average, correlation, delay, first, np, plt):
     return
 
 
-@app.cell
-def _(COUNT, RATE, delay, np, plt, singles):
-    _ns = singles / RATE * 1e9
-    _fig, _ax = plt.subplots(figsize=(10, 4))
-    _ax.hist(_ns, bins=20, color="tab:blue", alpha=0.8)
-    _ax.axvline(np.median(_ns), color="tab:orange", lw=1.2, label=f"median {np.median(_ns):.2f} ns")
-    _ax.axvline(delay / RATE * 1e9, color="tab:red", lw=1.2, ls=":",
-                label=f"averaged {delay / RATE * 1e9:.2f} ns")
-    _ax.set(xlabel="delay TX1 to RX1 (ns)", ylabel="replies",
-            title=f"{COUNT} single packets: spread {_ns.std():.2f} ns ({singles.std():.4f} samples)")
-    _ax.legend()
-    _ax.grid(alpha=0.3)
-    _fig
-    return
-
-
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(
         r"""
-        ## 10 000 replies, averaged in groups
+        ## The noise, single packets against averages of 100
 
-        One reply is noisy; adding N replies before measuring makes the noise about √N times
-        smaller, and adding costs one addition a reply where measuring costs FFTs. So here
-        10 000 more replies are added in groups of 100, and only each group's average is
-        measured: its delay, and the phase of the carrier that came back. Each group is then
-        about 10 times (√100) less noisy than a single packet.
-
-        Both are shown as the distance light travels: a delay as its time times the speed of
-        light, a phase as its share of a wavelength (12.3 cm at 2.44 GHz, so 1 degree is
-        341 µm).
+        Each chart puts the 1 000 single replies above the 100 averages of 100, on the same
+        axis: the averages are about 10 times (√100) less spread. A deviation is shown as its
+        time, in ns, or in ps when the largest is below 1 ns; each spread also as the distance
+        light travels in it, in µm (1 ps is 300 µm). A phase is its share of a period (1 degree is 1.763 ps, or 529 µm, at
+        1575.42 MHz), with the degrees on the chart's top.
         """
     )
     return
 
 
 @app.cell
-def _(LO, SETS, delay_of, iq, np, packet, pulse, time):
-    GROUP, GROUPS = 100, 100
-    _n = 1024
-    _sent = np.conj(np.fft.fft(pulse, _n))
+def _(np, plt):
+    UM_PER_NS = 299_792.458             # The distance light travels in 1 ns, in µm.
 
-    def _phase_of(rx):
-        # The carrier's phase at the correlation's peak, in degrees.
-        _c = np.fft.ifft(np.fft.fft(rx, _n) * _sent)[:SETS]
-        return np.degrees(np.angle(_c[np.argmax(np.abs(_c))]))
+    def in_time(*deviations_ns):
+        # The deviations in ns while the largest is 1 ns or more, else in ps;
+        # returns them, the unit and the unit's count a ns.
+        largest = max(np.nanmax(np.abs(d)) for d in deviations_ns)
+        per_ns, unit = (1.0, "ns") if largest >= 1 else (1000.0, "ps")
+        return [d * per_ns for d in deviations_ns], unit, per_ns
 
-    group_delays, group_phases = np.empty(GROUPS), np.empty(GROUPS)
-    _total = np.zeros(SETS, np.complex128)
-    _started = time.monotonic()
-    iq.send(packet)
-    for _k in range(GROUP * GROUPS):
-        _reply = iq.reply(SETS)
-        if _k + 1 < GROUP * GROUPS:
-            iq.send(packet)                 # The next one flies while this one is added.
-        _total += _reply
-        if (_k + 1) % GROUP == 0:           # A whole group: its average measured.
-            _g = _k // GROUP
-            group_delays[_g] = delay_of(_total / GROUP)[0][0]
-            group_phases[_g] = _phase_of(_total / GROUP)
-            _total[:] = 0
-    _elapsed = time.monotonic() - _started
-    print(f"{GROUP * GROUPS} replies in {_elapsed:.1f} s ({GROUP * GROUPS / _elapsed:.0f} a second), "
-          f"{GROUPS} groups of {GROUP}, at {LO / 1e9:.2f} GHz")
-    groups_done = True                      # The cells after it run after it.
-    return GROUP, group_delays, group_phases, groups_done
+    def spread(values, unit, per_ns):
+        # A row's spread: in the axis's unit, and as light's travel in µm.
+        sd = np.nanstd(values, ddof=1)
+        return f"spread {sd:.3g} {unit} ({sd / per_ns * UM_PER_NS:,.0f} µm)"
+
+    def spread_chart(rows, xlabel, title):
+        # One histogram a row, (values, label, colour), on one shared axis,
+        # each row's label in its corner.
+        fig, axes = plt.subplots(len(rows), 1, figsize=(10, 2.6 * len(rows)), sharex=True, layout="constrained")
+        edges = np.linspace(min(np.nanmin(v) for v, _, _ in rows), max(np.nanmax(v) for v, _, _ in rows), 61)
+        for ax, (values, label, colour) in zip(axes, rows):
+            ax.hist(values[~np.isnan(values)], bins=edges, color=colour)
+            ax.text(0.01, 0.95, label, transform=ax.transAxes, va="top",
+                    bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.8})
+            ax.set(ylabel="batches")
+            ax.grid(alpha=0.3)
+        axes[-1].set_xlabel(xlabel)
+        fig.suptitle(title)
+        return fig, axes
+    return UM_PER_NS, in_time, spread, spread_chart
 
 
 @app.cell
-def _(GROUP, RATE, group_delays, np, plt):
-    # The delay of each group's average around their mean, as the distance
-    # light travels in it (the speed of light, 299 792 458 m/s).
-    _um = (group_delays - group_delays.mean()) / RATE * 299_792_458.0 * 1e6
-    _fig, _ax = plt.subplots(figsize=(10, 4))
-    _ax.hist(_um, bins=20, color="tab:blue")
-    _ax.set(xlabel="deviation from the mean delay, as a distance (µm)", ylabel="groups",
-            title=f"TX1 to RX1, averages of {GROUP} replies: spread {_um.std(ddof=1):.0f} µm, "
-                  f"the mean of all to {_um.std(ddof=1) / np.sqrt(len(_um)):.0f} µm")
-    _ax.grid(alpha=0.3)
+def _(in_time, np, single, spread, spread_chart, test):
+    def _delays_ns(t):
+        # Each batch's delay around their mean, in ns.
+        sets = np.asarray(t.channels[0].batch_delays_sets)
+        return (sets - np.nanmean(sets)) / t.rate_hz * 1e9
+
+    (_one, _hundred), _unit, _per_ns = in_time(_delays_ns(single), _delays_ns(test))
+    _fig, _ = spread_chart(
+        [(_one, f"single replies: {spread(_one, _unit, _per_ns)}", "tab:gray"),
+         (_hundred, f"averages of 100: {spread(_hundred, _unit, _per_ns)}", "tab:blue")],
+        f"deviation from the mean delay ({_unit})", "the delay TX1 to RX1")
     _fig
     return
 
 
 @app.cell
-def _(GROUP, LO, group_phases, np, plt):
-    # The carrier's phase of each group's average as a share of a wavelength.
-    _wavelength_um = 299_792_458.0 / LO * 1e6
-    _deg = np.degrees(np.unwrap(np.radians(group_phases)))
-    _um = (_deg - _deg.mean()) / 360 * _wavelength_um
-    _fig, _ax = plt.subplots(figsize=(10, 4))
-    _ax.hist(_um, bins=20, color="tab:green")
-    _ax.set(xlabel="phase deviation, as a distance (µm)", ylabel="groups",
-            title=f"the carrier's phase at {LO / 1e9:.2f} GHz, averages of {GROUP}: "
-                  f"spread {_um.std(ddof=1):.0f} µm ({_deg.std(ddof=1):.2f} degrees)")
-    _top = _ax.secondary_xaxis("top", functions=(lambda um: um / _wavelength_um * 360,
-                                                 lambda deg: deg / 360 * _wavelength_um))
+def _(LO, UM_PER_NS, in_time, np, single, spread, spread_chart, test):
+    def _phases_ns(t):
+        # Each batch's carrier phase around their mean, as the time of that
+        # share of a period, in ns.
+        deg = np.degrees(np.unwrap(np.radians(np.asarray(t.channels[0].batch_phases_deg))))
+        return (deg - np.nanmean(deg)) / 360 / LO * 1e9
+
+    (_one, _hundred), _unit, _per_ns = in_time(_phases_ns(single), _phases_ns(test))
+    _fig, _axes = spread_chart(
+        [(_one, f"single replies: {spread(_one, _unit, _per_ns)}", "tab:gray"),
+         (_hundred, f"averages of 100: {spread(_hundred, _unit, _per_ns)}", "tab:green")],
+        f"phase deviation ({_unit})", f"the carrier's phase at {LO / 1e6:.2f} MHz")
+    _per_deg = _per_ns / 360 / LO * 1e9   # The axis's unit a degree.
+    _top = _axes[0].secondary_xaxis("top", functions=(lambda x: x / _per_deg, lambda deg: deg * _per_deg))
     _top.set_xlabel("degrees")
-    _ax.grid(alpha=0.3)
+    _per_um = _per_ns / UM_PER_NS        # The axis's unit a µm of light's travel.
+    _um = _axes[-1].secondary_xaxis(-0.45, functions=(lambda x: x / _per_um, lambda um: um * _per_um))
+    _um.set_xlabel("phase deviation, as light's travel (µm)")
     _fig
     return
 
@@ -396,35 +316,25 @@ def _(GROUP, LO, group_phases, np, plt):
 def _(mo):
     mo.md(
         r"""
-        ## Compared with the radio server's own measurement
+        ## Every configuration
 
-        The radio server's `loopdelay` measures the same loop inside the server: 10 000 packets
-        in full duplex for each of the port's configurations, many in flight at once, their replies
-        summed and the delay estimated on the sum, its precision from 20 batches. It sets the chip
-        up itself, and uses its own pulse, so its figure differs from this notebook's by a fraction
-        of a sample; what to compare is how precisely each knows it.
+        The delay of all 10 000 replies summed, for each of the port's configurations, and how
+        precisely it is known: its standard error, from the 100 batches.
         """
     )
     return
 
 
 @app.cell
-def _(LO, RX_GAIN, TX_GAIN, delay, groups_done, iq, radio):
-    # The server measures through slot 1 bound for Linux, so this notebook's
-    # IQ stream lets slot 1 go first; this cell runs after the groups.
-    assert groups_done
-    iq.close()
-    radio.request("slot_linux", slot=1, port=6001)
-    _reply = radio.request("loopdelay", rx_gain_mdb=RX_GAIN * 1000, tx_gain_mdb=round(TX_GAIN * 1000),
-                           hz=int(LO))
-    radio.request("slot_off", slot=1)
-
-    # Each configuration's delay and its precision, then this notebook's.
-    for _test in _reply.results:
+def _(reply):
+    for _test in reply.results:
         for _ch in _test.channels:
-            print(f"{_test.config:>22}  RX{_ch.rx}: {_ch.delay_sets:.5f} samples ({_ch.delay_ns:.3f} ns) "
-                  f"± {_ch.standard_error_sets:.5f}, {_test.summed} packets in {_test.elapsed_ms / 1000:.1f} s")
-    print(f"{'this notebook':>22}  RX1: {delay:.5f} samples")
+            if not _ch.measured:
+                print(f"{_test.config:>22}  RX{_ch.rx}: no pulse (is it cabled?)")
+                continue
+            print(f"{_test.config:>22}  RX{_ch.rx}: {_ch.delay_sets:.5f} samples ({_ch.delay_ns:.4f} ns) "
+                  f"± {_ch.standard_error_ns * 1000:.2f} ps, {_test.summed} replies in "
+                  f"{_test.elapsed_ms / 1000:.1f} s")
     return
 
 
