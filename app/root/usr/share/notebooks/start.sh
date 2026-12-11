@@ -48,7 +48,7 @@ mkdir -p "$XDG_CACHE_HOME"
 [ -d "$CACHE" ] && cp -Rs "$CACHE/." "$XDG_CACHE_HOME/"
 
 # marimo in the scratch space, where a notebook's files written by name go:
-# the container's root is read-only.
+# the container's root is read-only. launch.py titles its list of notebooks.
 cd /media/temp
-exec python3 -m marimo -q edit --headless --host 127.0.0.1 --port 2718 --no-token --skip-update-check \
+exec python3 /usr/share/notebooks/launch.py -q edit --headless --host 127.0.0.1 --port 2718 --no-token --skip-update-check \
 	--base-url /notebooks --allow-origins "https://$(hostname | tr A-Z a-z).local" "$NOTEBOOKS"

@@ -25,7 +25,10 @@
 # here with its paths in a temporary directory and a stand-in python3: the
 # notebooks' folder made, the examples copied in where missing and a
 # changed one kept, the caches linked, marimo started below /notebooks on
-# the loopback alone for the board's own origin. The notebooks: each a
+# the loopback alone for the board's own origin. launch.py, with a stand-in
+# marimo: the home page titled "ZeSDR Notebooks" with ZeSDR's logo, a
+# notebook's page as marimo makes it, nothing run when a kernel's spawn
+# imports it. The notebooks: each a
 # marimo app, each reaching the radio by zesdr_client alone; the loopback
 # notebook never above -50 dB on TX1.
 
@@ -86,13 +89,54 @@ class App(unittest.TestCase):
             self.assertEqual((d / "temp/cache/jedi/x").read_text(), "cached")
             self.assertTrue((d / "temp/cache/jedi/x").is_symlink())              # No RAM of /media/temp.
             args = (d / "args").read_text().splitlines()
-        self.assertEqual(args[:4], ["-m", "marimo", "-q", "edit"])
+        self.assertEqual(args[:3], ["/usr/share/notebooks/launch.py", "-q", "edit"])
         options = dict(zip(args, args[1:]))
         self.assertEqual((options["--host"], options["--port"], options["--base-url"]),
                          ("127.0.0.1", "2718", "/notebooks"))
         self.assertTrue(re.fullmatch(r"https://[a-z0-9-]+\.local", options["--allow-origins"]), options)
         self.assertIn("--no-token", args)
         self.assertEqual(args[-1], str(notebooks))
+
+    def test_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            # A stand-in marimo: its template's default title, a home page
+            # and a notebook's page rendered by its command line.
+            d = Path(d)
+            (d / "marimo/_cli").mkdir(parents=True)
+            (d / "marimo/__init__.py").write_text("")
+            (d / "marimo/_cli/__init__.py").write_text("")
+            (d / "marimo/_templates.py").write_text(
+                'def _render_page_config(html, *, mode, default_title="marimo"):\n'
+                '    return html.replace("{{ title }}", default_title)\n'
+                'def home_page_template(html):\n'
+                '    return _render_page_config(html, mode="home")\n'
+                'def notebook_page_template(html):\n'
+                '    return _render_page_config(html, mode="edit", default_title="loopback")\n')
+            (d / "marimo/_cli/cli.py").write_text(
+                "import sys\n"
+                "from marimo._templates import home_page_template, notebook_page_template\n"
+                "def main(prog_name):\n"
+                "    print(prog_name, sys.argv[1:], home_page_template(PAGE),\n"
+                "          notebook_page_template(PAGE), sep='\\n')\n"
+                "PAGE = '<title>{{ title }}</title><body></body>'\n")
+            out = subprocess.run(["python3", str(SHARE / "launch.py"), "-q", "edit"], check=True,
+                                 capture_output=True, text=True, timeout=30,
+                                 env={"PYTHONPATH": str(d), "PYTHONDONTWRITEBYTECODE": "1"}).stdout
+
+            # A kernel started by "spawn" imports it as __mp_main__: no marimo.
+            spawned = subprocess.run(["python3", "-c", "import runpy, sys; "
+                                  f"runpy.run_path({str(SHARE / 'launch.py')!r}, run_name='__mp_main__')"],
+                                 check=True, capture_output=True, text=True, timeout=30,
+                                 env={"PYTHONPATH": str(d), "PYTHONDONTWRITEBYTECODE": "1"})
+        lines = out.splitlines()
+        name, argv, home, notebook = lines[0], lines[1], "\n".join(lines[2:-1]), lines[-1]
+        self.assertEqual((name, argv), ("marimo", "['-q', 'edit']"))
+        self.assertTrue(home.startswith("<title>ZeSDR Notebooks</title><body><script>"), home)
+        self.assertIn('header img[alt="marimo"]', home)                 # Beside marimo's logo,
+        self.assertIn("data:image/svg+xml;base64,", home)                # the SVG inline,
+        self.assertIn('link.href = "/"', home)                          # to the board's page.
+        self.assertEqual(notebook, "<title>loopback</title><body></body>")
+        self.assertEqual((spawned.stdout, spawned.stderr), ("", ""))
 
     def test_notebooks(self):
         notebooks = sorted((SHARE / "examples").glob("*.py"))
