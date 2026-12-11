@@ -39,6 +39,65 @@ took 2.4 s; the whole notebook, with the band's scan and every configuration of 
 a minute. It needs a radio server whose `loopdelay` returns its finished data (`batches` and
 `data`).
 
+## Quickstart
+
+For a first look at a PlutoSky R2, nothing needs building: zesdr.org has the card ready, with
+ZeSDR's firmware, its radio server and the notebooks in one zip.
+
+**1. Download the card** from [zesdr.org](https://zesdr.org/sdcard.html) and compare its
+SHA-256 with the one the page lists:
+
+```sh
+wget https://zesdr.org/dl/sdcard/zesdr-sdcard-plutosky_r2-0.1-notebooks.zip
+sha256sum zesdr-sdcard-plutosky_r2-0.1-notebooks.zip
+```
+
+**2. Unzip it onto the root of a microSD card** formatted FAT32 (SDHC, 32 GB at most), so that
+`BOOT.BIN`, `AUTOEXEC.BAT` and the folder `zesdr-server/` sit at the card's top level:
+
+```sh
+unzip zesdr-sdcard-plutosky_r2-0.1-notebooks.zip -d /media/$USER/<card>/
+sync
+```
+
+**3. Boot the R2 from the card:** the card in its slot, both boot switches up (SD), its Ethernet
+port on your network, its USB console on your computer, then the power on.
+
+**4. Open its serial console**, 115200 baud, on the port the R2 appears as (here
+`/dev/ttyACM0`; `ls /dev/ttyACM* /dev/ttyUSB*` lists them). It lands in the board's shell, and the
+boot's last lines name the board, `network: zesdr-XXXX.local, ...`:
+
+```sh
+screen /dev/ttyACM0 115200           # leave with Ctrl-a k
+```
+
+**5. Once, on an R2 new to ZeSDR: its store.** The radio server keeps its keys and your notebooks
+in the board's store on its flash, which a board with its vendor's firmware does not have, and
+without it the server does not start. One command makes it, after backing the whole flash up
+onto the card and checking the copy (undoing it, and making ZeSDR the board's own firmware: [ZeSDR's
+README](https://github.com/ZeSDR/ZeSDR#from-a-microsd-card-then-for-good)). An R2 that already runs
+ZeSDR from its flash skips this:
+
+```sh
+sudo zesdr-make-permanent
+```
+
+**6. The web password, once.** The board's page and the notebooks share it. On the serial
+console, once the radio server runs, the password typed without being shown, then Enter:
+
+```sh
+sudo zesdr-launch list               # zesdr-server running
+read -rs PW && printf '%s\n' "$PW" | sudo zesdr-credential password set; unset PW
+sudo zesdr-credential fingerprint    # the certificate's SHA-256, for the next step
+```
+
+**7. Open the notebooks** at `https://zesdr-XXXX.local/notebooks/`, by the board's name. The
+browser warns once about the certificate, which the board made itself: compare its SHA-256 with
+the fingerprint above, then accept it. Any user name and the web password let you in.
+
+**8. Run the example.** Join TX1 to RX1, and TX2 to RX2, each through a 10 dB attenuator
+([step 2 below](#2-cable-the-two-loops)), open `loopback.py` and press **Run all**.
+
 ## Step by step
 
 ### 1. The card
