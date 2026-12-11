@@ -1,7 +1,13 @@
 {
-  "name": "hello",
-  "start": ["/usr/bin/python3", "-u", "/usr/share/hello/server.py"],
-  "environment": ["HOME=/media/temp", "TMPDIR=/media/temp", "PYTHONDONTWRITEBYTECODE=1"],
-  "proxy": {"prefix": "/hello", "port": 8080},
-  "mounts": []
+  "name": "notebooks",
+  "start": ["/bin/sh", "/usr/share/notebooks/start.sh"],
+  "environment": ["HOME=/media/temp", "TMPDIR=/media/temp", "PYTHONDONTWRITEBYTECODE=1",
+                  "XDG_CACHE_HOME=/media/temp/cache", "MPLCONFIGDIR=/media/temp/cache/matplotlib"],
+  "proxy": {"prefix": "/notebooks", "port": 2718},
+  "mounts": [
+    {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+     "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]},
+    {"destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+     "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=16m"]}
+  ]
 }

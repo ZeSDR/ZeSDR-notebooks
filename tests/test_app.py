@@ -1,6 +1,6 @@
 #
-# test_app.py: the hello-world application on this computer, its radio a
-# stand-in for zesdr_client, and its app.json against its server
+# test_app.py: the notebooks' application: app.json, its start script, the
+# notebooks
 #
 # Copyright (c) 2026 Milosch Meriac <meriac@bitqan.ae>
 #    developed at Bitqan Systems Design (bitqan.ae)
@@ -20,172 +20,100 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# server.py run here (it needs numpy: skipped without), zesdr_client a
-# stand-in whose status is set by each test. Checked: app.json's proxy is
-# the server's prefix and port; /hello/ is the page, /hello leads to it, a
-# logo is a PNG, a file not beside the page and a path outside the prefix
-# are not served; the WebSocket's first state: numpy's tone at 1000 Hz,
-# the FPGA's readings, the chip held in reset, then set up with its
-# temperature; a radio server that cannot be reached shown as such, and
-# reached again at the next read.
+# app.json: the start script, marimo's prefix and port as the proxy's, a
+# terminal's /dev/pts and /dev/shm, the caches in /media/temp. start.sh run
+# here with its paths in a temporary directory and a stand-in python3: the
+# notebooks' folder made, the examples copied in where missing and a
+# changed one kept, the caches linked, marimo started below /notebooks on
+# the loopback alone for the board's own origin. The notebooks: each a
+# marimo app, each reaching the radio by zesdr_client alone; the loopback
+# notebook never above -50 dB on TX1.
 
-import asyncio
-import base64
-import importlib.util
+import ast
 import json
 import os
-import socket
-import sys
-import threading
-import types
+import re
+import subprocess
+import tempfile
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVER = ROOT / "app" / "root" / "usr" / "share" / "hello" / "server.py"
-try:
-    import numpy  # noqa: F401
-    HAVE_NUMPY = True
-except ImportError:
-    HAVE_NUMPY = False
-
-
-class Reply:
-    """A stand-in of the server's StatusReply: its fields, and HasField for
-    the optional ones."""
-
-    def __init__(self, initialized, temperature_mc=None):
-        """The chip's state; the FPGA's readings fixed."""
-        self.initialized, self.temperature_mc = initialized, temperature_mc
-        self.fpga = types.SimpleNamespace(temperature_mc=49462, vccint_mv=997)
-
-    def HasField(self, name):
-        """Whether an optional field is set."""
-        return name == "fpga" or (name == "temperature_mc" and self.temperature_mc is not None)
-
-
-class Board:
-    """A stand-in of zesdr_client.Board: connect() fails while `down`, a
-    status request answers `reply`."""
-
-    down = False
-    reply = Reply(False)
-
-    @classmethod
-    def connect(cls):
-        """A connection, or ConnectionError while the server is down."""
-        if cls.down:
-            raise ConnectionError("cannot reach the radio server")
-        return cls()
-
-    def request(self, name):
-        """The status, or ConnectionError once the server has gone."""
-        if Board.down:
-            raise ConnectionError("the server closed the connection")
-        return Board.reply
-
-    def close(self):
-        """Nothing to close."""
-
-
-def free_port():
-    """A TCP port of this computer's loopback that nothing listens on."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+APP = ROOT / "app"
+SHARE = APP / "root" / "usr" / "share" / "notebooks"
 
 
 class App(unittest.TestCase):
-    def test_proxy_is_the_server(self):
-        app = json.loads((ROOT / "app" / "app.json").read_text())
-        text = SERVER.read_text()
-        self.assertIn(f'HELLO_PREFIX = "{app["proxy"]["prefix"]}"', text)
-        self.assertIn(f'HELLO_ADDRESS = ("127.0.0.1", {app["proxy"]["port"]})', text)
-        self.assertEqual(app["start"][-1], "/" + SERVER.relative_to(ROOT / "app" / "root").as_posix())
+    def test_app_json(self):
+        app = json.loads((APP / "app.json").read_text())
+        self.assertEqual(app["name"], "notebooks")
+        self.assertEqual(app["start"], ["/bin/sh", "/usr/share/notebooks/start.sh"])
+        self.assertEqual(app["proxy"], {"prefix": "/notebooks", "port": 2718})
+        self.assertEqual([m["destination"] for m in app["mounts"]], ["/dev/pts", "/dev/shm"])
+        environment = dict(e.split("=", 1) for e in app["environment"])
+        self.assertEqual(environment["XDG_CACHE_HOME"], "/media/temp/cache")
+        self.assertEqual(environment["MPLCONFIGDIR"], "/media/temp/cache/matplotlib")
 
+    def test_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Its paths in the temporary directory, python3 a stand-in that
+            # writes its arguments.
+            d = Path(d)
+            script = (SHARE / "start.sh").read_text()
+            self.assertIn("\ncd /media/temp\n", script)                 # Files written by name: scratch.
+            for path in ("/persistent/apps/zesdr-server/notebooks", "/usr/share/notebooks/examples",
+                         "/var/cache/notebooks", "/media/temp"):
+                script = script.replace(path, str(d / path.lstrip("/")))
+            (d / "usr/share/notebooks/examples").mkdir(parents=True)
+            for name in ("a.py", "b.py"):
+                (d / "usr/share/notebooks/examples" / name).write_text(f"example {name}")
+            (d / "persistent/apps/zesdr-server/notebooks").mkdir(parents=True)
+            (d / "persistent/apps/zesdr-server/notebooks/b.py").write_text("changed")
+            (d / "var/cache/notebooks/jedi").mkdir(parents=True)
+            (d / "var/cache/notebooks/jedi/x").write_text("cached")
+            (d / "media/temp").mkdir(parents=True)
+            (d / "bin").mkdir()
+            (d / "bin/python3").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {d}/args\n')
+            (d / "bin/python3").chmod(0o755)
+            (d / "start.sh").write_text(script)
+            subprocess.run(["sh", str(d / "start.sh")], check=True, timeout=30,
+                           env={"PATH": f"{d}/bin:/usr/bin:/bin", "XDG_CACHE_HOME": str(d / "temp/cache")})
 
-@unittest.skipUnless(HAVE_NUMPY, "no numpy on this computer")
-class Server(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # The stand-in in zesdr_client's place, then server.py on a free port.
-        sys.modules["zesdr_client"] = types.SimpleNamespace(Board=Board)
-        spec = importlib.util.spec_from_file_location("hello_server", SERVER)
-        server = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(server)
-        cls.port = free_port()
-        server.HELLO_ADDRESS = ("127.0.0.1", cls.port)
-        cls.loop = asyncio.new_event_loop()
-        threading.Thread(target=cls.loop.run_until_complete, args=(server.Server().main(),), daemon=True).start()
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", cls.port), timeout=1).close()
-                break
-            except OSError:
-                threading.Event().wait(0.05)
+            # The folder, the examples, the caches, marimo's command line.
+            notebooks = d / "persistent/apps/zesdr-server/notebooks"
+            self.assertEqual((notebooks / "a.py").read_text(), "example a.py")
+            self.assertEqual((notebooks / "b.py").read_text(), "changed")
+            self.assertEqual((d / "temp/cache/jedi/x").read_text(), "cached")
+            self.assertTrue((d / "temp/cache/jedi/x").is_symlink())              # No RAM of /media/temp.
+            args = (d / "args").read_text().splitlines()
+        self.assertEqual(args[:4], ["-m", "marimo", "-q", "edit"])
+        options = dict(zip(args, args[1:]))
+        self.assertEqual((options["--host"], options["--port"], options["--base-url"]),
+                         ("127.0.0.1", "2718", "/notebooks"))
+        self.assertTrue(re.fullmatch(r"https://[a-z0-9-]+\.local", options["--allow-origins"]), options)
+        self.assertIn("--no-token", args)
+        self.assertEqual(args[-1], str(notebooks))
 
-    @classmethod
-    def tearDownClass(cls):
-        del sys.modules["zesdr_client"]
+    def test_notebooks(self):
+        notebooks = sorted((SHARE / "examples").glob("*.py"))
+        self.assertTrue(notebooks)
+        for path in notebooks:
+            with self.subTest(notebook=path.name):
+                text = path.read_text()
+                tree = ast.parse(text)
+                self.assertIn("app = marimo.App(", text)
+                self.assertTrue(any(isinstance(n, ast.FunctionDef) and any(
+                    getattr(d, "attr", None) == "cell" for d in n.decorator_list) for n in tree.body))
+                imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+                self.assertNotIn("zesdr", imported)                     # The retired library.
+                self.assertIn("zesdr_client", imported)
 
-    def setUp(self):
-        Board.down, Board.reply = False, Reply(False)
-
-    def get(self, path):
-        """GET `path`: its status, content type and body."""
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
-            return r.status, r.headers["Content-Type"], r.read()
-
-    def test_page_and_files(self):
-        status, kind, body = self.get("/hello/")
-        self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
-        self.assertIn(b"<title>ZeSDR Python Container: Hello World</title>", body)
-        self.assertEqual(self.get("/hello")[2], body)                     # Led to the page.
-        self.assertTrue(self.get("/hello/zesdr-logo.png")[2].startswith(b"\x89PNG"))
-        for path in ("/", "/zesdr-logo.png", "/hello/server.py", "/hello/../app.json", "/hello/x/index.html"):
-            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError):
-                self.get(path)
-
-    def states(self):
-        """The WebSocket's states, as they come."""
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
-        self.addCleanup(s.close)
-        key = base64.b64encode(os.urandom(16)).decode()
-        s.sendall(f"GET /hello/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                  f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            buf += s.recv(4096)
-        head, buf = buf.split(b"\r\n\r\n", 1)
-        self.assertTrue(head.startswith(b"HTTP/1.1 101"))
-        while True:
-            while len(buf) < 4 or len(buf) < 4 + int.from_bytes(buf[2:4], "big"):
-                buf += s.recv(4096)
-            n = buf[1] & 0x7F
-            start, n = (4, int.from_bytes(buf[2:4], "big")) if n == 126 else (2, n)
-            data, buf = buf[start:start + n], buf[start + n:]
-            yield json.loads(data)
-
-    def test_states(self):
-        states = self.states()
-        state = next(states)
-        self.assertEqual(state["tone_hz"], 1000.0)
-        self.assertEqual(state["fpga"], {"temperature_mc": 49462, "vccint_mv": 997})
-        self.assertEqual((state["initialized"], state["temperature_c"], state["error"]), (False, None, None))
-        Board.reply = Reply(True, 42125)
-        state = next(states)
-        self.assertEqual((state["initialized"], state["temperature_c"]), (True, 42.125))
-
-    def test_radio_server_away(self):
-        Board.down = True
-        states = self.states()
-        state = next(states)
-        self.assertIn("no radio server", state["error"])
-        self.assertIsNone(state["fpga"])
-        Board.down = False
-        self.assertIsNone(next(states)["error"])                          # Reached again.
+    def test_loopback_power(self):
+        text = (SHARE / "examples" / "loopback.py").read_text()
+        gains = [float(g) for g in re.findall(r"^\s*TX_GAIN = (-?[0-9.]+)", text, re.M)]
+        self.assertEqual(len(gains), 1)
+        self.assertLessEqual(gains[0], -50)
+        self.assertIn("assert TX_GAIN <= -50", text)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #
-# test_board.py: the card installer.py made, on a board: the application
-# through the radio server, behind the board's web password
+# test_board.py: the notebooks' card on a board: marimo through the radio
+# server, behind the board's web password, and the radio from the container
 #
 # Copyright (c) 2026 Milosch Meriac <meriac@bitqan.ae>
 #    developed at Bitqan Systems Design (bitqan.ae)
@@ -20,20 +20,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# On a board running ZeSDR with this repository's card in its slot
-# (ZESDR_BOARD names it, such as zesdr-XXXX.local, ZESDR_WEB_PASSWORD its
-# web password; skipped without; waits up to 60 s for the page). The board's
-# certificate is its own, and is not checked here. Checked: the page asks
-# for the password, and with it is the application's at /hello/, a logo
-# beside it; the WebSocket from the board's own origin gives the state, the
-# FPGA's readings from the radio server among it; from another site's page
-# it is refused.
+# On a board running ZeSDR with this card in its slot (ZESDR_BOARD names
+# it, such as zesdr-XXXX.local, ZESDR_WEB_PASSWORD its web password;
+# skipped without; waits up to 120 s for marimo). The board's certificate is
+# its own, and is not checked here. Checked: /notebooks/ refused without
+# the password (401), marimo's page with it, the board's own page still at
+# /; marimo's WebSocket upgraded from the board's own origin and refused
+# from another (403); and, over SSH as zesdr (the board's key for this
+# computer), zesdr_client and zesdr inside the server's container (crun
+# exec): the radio server's status, the FPGA's readings in it. Nothing is
+# transmitted.
 
 import base64
 import json
 import os
 import socket
 import ssl
+import subprocess
 import time
 import unittest
 import urllib.error
@@ -55,60 +58,63 @@ def get(path, password=PASSWORD):
         return r.status, r.read()
 
 
+def in_container(argv):
+    """`argv` run in the radio server's container on the board, over SSH:
+    its standard output."""
+    command = "sudo crun --cgroup-manager=disabled exec zesdr-server " + " ".join(
+        "'" + a.replace("'", "'\\''") + "'" for a in argv)
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", f"zesdr@{BOARD}", command], capture_output=True,
+                          text=True, check=True, timeout=120).stdout
+
+
 @unittest.skipUnless(BOARD and PASSWORD, "no board: set ZESDR_BOARD=zesdr-XXXX.local and ZESDR_WEB_PASSWORD")
 class Board(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Waits up to 60 s for the page: the card's container starts the
-        application, then Python and numpy load."""
-        for _ in range(120):
+        """Waits up to 120 s for marimo: the container starts it before the
+        server, and Python, marimo and its packages load."""
+        for _ in range(240):
             try:
-                get("/hello/")
+                get("/notebooks/")
                 return
             except (OSError, urllib.error.HTTPError):
                 time.sleep(0.5)
 
-    def test_password_then_page(self):
+    def test_password_then_marimo(self):
         with self.assertRaises(urllib.error.HTTPError) as refused:
-            get("/hello/", password="")
+            get("/notebooks/", password="")
         self.assertEqual(refused.exception.code, 401)
-        status, body = get("/hello/")
+        status, body = get("/notebooks/")
         self.assertEqual(status, 200)
-        self.assertIn(b"<title>ZeSDR Python Container: Hello World</title>", body)
-        self.assertTrue(get("/hello/litex-sdr-logo.png")[1].startswith(b"\x89PNG"))
+        self.assertIn(b"marimo", body)
+        self.assertNotIn(b"marimo", get("/")[1])                          # The board's own page.
 
     def handshake(self, origin):
-        """The WebSocket's handshake on /hello/ws from `origin`: the
-        socket, kept open, the response's head and what followed it."""
+        """marimo's WebSocket handshake from `origin`: the response's head."""
         s = CONTEXT.wrap_socket(socket.create_connection((BOARD, 443), timeout=10), server_hostname=BOARD)
-        self.addCleanup(s.close)
-        key = base64.b64encode(os.urandom(16)).decode()
-        auth = base64.b64encode(f"zesdr:{PASSWORD}".encode()).decode()
-        s.sendall(f"GET /hello/ws HTTP/1.1\r\nHost: {BOARD}\r\nOrigin: {origin}\r\nAuthorization: Basic {auth}\r\n"
-                  f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-                  "Sec-WebSocket-Version: 13\r\n\r\n".encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            buf += s.recv(4096)
-        head, rest = buf.split(b"\r\n\r\n", 1)
-        return s, head, rest
+        with s:
+            key = base64.b64encode(os.urandom(16)).decode()
+            auth = base64.b64encode(f"zesdr:{PASSWORD}".encode()).decode()
+            s.sendall(f"GET /notebooks/ws?session_id=s_test HTTP/1.1\r\nHost: {BOARD}\r\nOrigin: {origin}\r\n"
+                      f"Authorization: Basic {auth}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += s.recv(4096)
+        return buf.split(b"\r\n\r\n", 1)[0]
 
-    def test_state(self):
-        s, head, buf = self.handshake(f"https://{BOARD}")
-        self.assertTrue(head.startswith(b"HTTP/1.1 101"), head)
-        while len(buf) < 4 or len(buf) < 4 + int.from_bytes(buf[2:4], "big"):
-            buf += s.recv(4096)
-        n = buf[1] & 0x7F
-        start, n = (4, int.from_bytes(buf[2:4], "big")) if n == 126 else (2, n)
-        state = json.loads(buf[start:start + n])
-        self.assertEqual(state["tone_hz"], 1000.0)
-        self.assertEqual(f"{state['host']}.local".lower(), BOARD.lower())
-        self.assertIsNone(state["error"])
-        self.assertGreater(state["fpga"]["vccint_mv"], 0)
+    def test_websocket_origin(self):
+        self.assertTrue(self.handshake(f"https://{BOARD}").startswith(b"HTTP/1.1 101"))
+        self.assertTrue(self.handshake("https://example.com").startswith(b"HTTP/1.1 403"))
 
-    def test_another_site_refused(self):
-        _, head, _ = self.handshake("https://example.com")
-        self.assertTrue(head.startswith(b"HTTP/1.1 403"), head)
+    def test_radio_from_the_container(self):
+        code = ("import json; from zesdr_client import Board\n"
+                "with Board.connect() as b:\n"
+                "    r = b.request('status')\n"
+                "    print(json.dumps({'vccint_mv': r.fpga.vccint_mv, 'initialized': r.initialized}))")
+        state = json.loads(in_container(["/usr/bin/python3", "-c", code]))
+        self.assertGreater(state["vccint_mv"], 0)
+        self.assertIn('"cmd":"status"', in_container(["/usr/local/bin/zesdr", "--json", "status"]).replace(" ", ""))
 
 
 if __name__ == "__main__":
